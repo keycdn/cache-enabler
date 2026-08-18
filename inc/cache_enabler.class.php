@@ -595,11 +595,12 @@ final class Cache_Enabler {
      * @param   bool    $restart_engine   (Optional) Whether to restart the cache engine. Default false.
      * @return  array                     An array of callback returns with blog IDs as the keys.
      */
-    private static function each_site( $sites, $callback, $callback_params = array(), $restart_engine = false ) {
+    private static function each_site( $sites, $callback, $callback_params = array(), $restart_engine = false, $force = false ) {
 
         $blog_ids          = $sites ? self::get_blog_ids() : array( get_current_blog_id() );
         $last_blog_id      = end( $blog_ids );
-        $skip_active_check = ! self::is_cache_enabler_active();
+        // When $force is true, skip checking whether Cache Enabler is active on each site and run the callback for all sites.
+        $skip_active_check = $force || ! self::is_cache_enabler_active();
         $callback_return   = array();
 
         foreach ( $blog_ids as $blog_id ) {
@@ -1021,6 +1022,8 @@ final class Cache_Enabler {
             'clear_site_cache_on_saved_term'     => 0,
             'clear_site_cache_on_saved_user'     => 0,
             'clear_site_cache_on_changed_plugin' => 0,
+            'clear_language_caches'              => 0,
+            'additional_language_urls'           => '',
             'convert_image_urls_to_webp'         => 0,
             'mobile_cache'                       => 0,
             'compress_cache'                     => 0,
@@ -1230,19 +1233,85 @@ final class Cache_Enabler {
 
         $title = ( is_multisite() && is_network_admin() ) ? esc_html__( 'Clear Network Cache', 'cache-enabler' ) : esc_html__( 'Clear Site Cache', 'cache-enabler' );
 
+        // Parent menu (no direct href) to host a submenu for language choices.
         $wp_admin_bar->add_menu(
             array(
                 'id'     => 'cache_enabler_clear_cache',
-                'href'   => wp_nonce_url( add_query_arg( array(
-                                '_cache'  => 'cache-enabler',
-                                '_action' => 'clear',
-                            ) ), 'cache_enabler_clear_cache_nonce' ),
+                'href'   => '#',
                 'parent' => 'top-secondary',
-                'title'  => '<span class="ab-item">' . $title . '</span>',
+                'title'  => '<span class="ab-item">' . $title . ' <span class="ab-icon"></span></span>',
                 'meta'   => array( 'title' => $title ),
             )
         );
 
+        // Child: clear all (existing behavior)
+        $wp_admin_bar->add_menu(
+            array(
+                'id'     => 'cache_enabler_clear_cache_all',
+                'href'   => wp_nonce_url( add_query_arg( array(
+                                '_cache'  => 'cache-enabler',
+                                '_action' => 'clear',
+                            ) ), 'cache_enabler_clear_cache_nonce' ),
+                'parent' => 'cache_enabler_clear_cache',
+                'title'  => esc_html__( 'Clear All Languages', 'cache-enabler' ),
+                'meta'   => array( 'title' => esc_html__( 'Clear All Languages', 'cache-enabler' ) ),
+            )
+        );
+
+        // Try to detect available languages from known multilingual plugins to build per-language submenu.
+        $language_items = array();
+        $site_home = rtrim( get_home_url(), '/' );
+
+        $language_items = self::get_language_items();
+
+        // If language items were detected, add per-language site-clear entries under the "Clear Site Cache" parent.
+        if ( ! empty( $language_items ) && is_array( $language_items ) ) {
+            // Normalize and deduplicate language items by host+path to avoid duplicated labels caused by
+            // different URL variants (with/without protocol, trailing slash, query var vs prefix).
+            $unique_items_site = array();
+
+            foreach ( $language_items as $lang_url => $label ) {
+                $u = rtrim( (string) $lang_url, '/' );
+                $parsed = wp_parse_url( $u );
+
+                // If parse failed, use the raw value as key.
+                if ( empty( $parsed ) || empty( $parsed['host'] ) ) {
+                    $key = strtolower( $u );
+                } else {
+                    $host = strtolower( $parsed['host'] );
+                    $path = isset( $parsed['path'] ) ? rtrim( $parsed['path'], '/' ) : '';
+                    $key = $host . ( $path !== '' ? "/" . ltrim( $path, '/' ) : '' );
+                }
+
+                if ( ! isset( $unique_items_site[ $key ] ) ) {
+                    $unique_items_site[ $key ] = array( 'url' => $u, 'label' => $label );
+                }
+            }
+
+            foreach ( $unique_items_site as $item ) {
+                $lang_url = $item['url'];
+                $label = $item['label'];
+
+                $wp_admin_bar->add_menu(
+                    array(
+                        'id'     => 'cache_enabler_clear_cache_lang_' . md5( $lang_url ),
+                        'href'   => wp_nonce_url( add_query_arg( array(
+                                        '_cache'  => 'cache-enabler',
+                                        '_action' => 'clearlang',
+                                        'lang_url' => rawurlencode( rtrim( $lang_url, '/' ) ),
+                                    ) ), 'cache_enabler_clear_cache_nonce' ),
+                        'parent' => 'cache_enabler_clear_cache',
+                        'title'  => esc_html__( 'Clear language: ', 'cache-enabler' ) . ' ' . esc_html( $label ),
+                        'meta'   => array( 'title' => esc_html( $label ) ),
+                    )
+                );
+            }
+        }
+
+        // Determine current page/post ID for page-level actions.
+        $current_page_id = self::get_current_page_post_id();
+
+        // Page-level clear still for front-end.
         if ( ! is_admin() ) {
             $wp_admin_bar->add_menu(
                 array(
@@ -1256,6 +1325,83 @@ final class Cache_Enabler {
                     'meta'   => array( 'title' => esc_html__( 'Clear Page Cache', 'cache-enabler' ) ),
                 )
             );
+
+            // Add "Clear All Translations" for the current page. If a post ID is available, include it; otherwise
+            // provide a broad action that will attempt to clear the current request path across detected language home URLs.
+            $translations_href_args = array(
+                '_cache'  => 'cache-enabler',
+                '_action' => 'cleartranslations',
+            );
+
+            if ( $current_page_id ) {
+                $translations_href_args['post_id'] = (int) $current_page_id;
+            }
+
+            $wp_admin_bar->add_menu(
+                array(
+                    'id'     => 'cache_enabler_clear_page_translations',
+                    'href'   => wp_nonce_url( add_query_arg( $translations_href_args ), 'cache_enabler_clear_cache_nonce' ),
+                    'parent' => 'cache_enabler_clear_page_cache',
+                    'title'  => esc_html__( 'Clear All Translations', 'cache-enabler' ),
+                    'meta'   => array( 'title' => esc_html__( 'Clear All Translations', 'cache-enabler' ) ),
+                )
+            );
+
+            // If language items were detected, add current-language page-clear entries only for translations.
+            if ( ! empty( $language_items ) && is_array( $language_items ) ) {
+                // Normalize and deduplicate language items by host+path to avoid duplicated labels caused by
+                // different URL variants (with/without protocol, trailing slash, query var vs prefix).
+                $unique_items = array();
+
+                foreach ( $language_items as $lang_url => $label ) {
+                    $u = rtrim( (string) $lang_url, '/' );
+                    $parsed = wp_parse_url( $u );
+
+                    // If parse failed, use the raw value as key.
+                    if ( empty( $parsed ) || empty( $parsed['host'] ) ) {
+                        $key = strtolower( $u );
+                    } else {
+                        $host = strtolower( $parsed['host'] );
+                        $path = isset( $parsed['path'] ) ? rtrim( $parsed['path'], '/' ) : '';
+                        $key = $host . ( $path !== '' ? "/" . ltrim( $path, '/' ) : '' );
+                    }
+
+                    if ( ! isset( $unique_items[ $key ] ) ) {
+                        $unique_items[ $key ] = array( 'url' => $u, 'label' => $label );
+                    }
+                }
+
+                foreach ( $unique_items as $item ) {
+                    $lang_url = $item['url'];
+                    $label = $item['label'];
+
+                    $lang_code = self::get_language_code_for_home_url( $lang_url );
+                    $translated_page_id = 0;
+
+                    if ( $current_page_id && $lang_code ) {
+                        $translated_page_id = self::get_translated_page_id_for_language( $current_page_id, $lang_code );
+                    }
+
+                    if ( $current_page_id && $lang_code && ! $translated_page_id ) {
+                        continue;
+                    }
+
+                    $wp_admin_bar->add_menu(
+                        array(
+                            'id'     => 'cache_enabler_clear_page_cache_lang_' . md5( $lang_url ),
+                            'href'   => wp_nonce_url( add_query_arg( array(
+                                            '_cache'   => 'cache-enabler',
+                                            '_action'  => 'clearlangurl',
+                                            'lang_url' => rawurlencode( rtrim( $lang_url, '/' ) ),
+                                            'post_id'  => (int) $current_page_id,
+                                        ) ), 'cache_enabler_clear_cache_nonce' ),
+                            'parent' => 'cache_enabler_clear_page_cache',
+                            'title'  => esc_html( $label ),
+                            'meta'   => array( 'title' => esc_html( $label ) ),
+                        )
+                    );
+                }
+            }
         }
     }
 
@@ -1329,7 +1475,7 @@ final class Cache_Enabler {
      */
     public static function process_clear_cache_request() {
 
-        if ( empty( $_GET['_cache'] ) || empty( $_GET['_action'] ) || $_GET['_cache'] !== 'cache-enabler' || ( $_GET['_action'] !== 'clear' && $_GET['_action'] !== 'clearurl' ) ) {
+        if ( empty( $_GET['_cache'] ) || empty( $_GET['_action'] ) || $_GET['_cache'] !== 'cache-enabler' || ( $_GET['_action'] !== 'clear' && $_GET['_action'] !== 'clearurl' && $_GET['_action'] !== 'clearlang' && $_GET['_action'] !== 'clearlangurl' && $_GET['_action'] !== 'cleartranslations' ) ) {
             return;
         }
 
@@ -1344,7 +1490,202 @@ final class Cache_Enabler {
         if ( $_GET['_action'] === 'clearurl' ) {
             self::clear_page_cache_by_url( Cache_Enabler_Engine::$request_headers['Host'] . Cache_Enabler_Engine::sanitize_server_input($_SERVER['REQUEST_URI'], false) );
         } elseif ( $_GET['_action'] === 'clear' ) {
-            self::each_site( ( is_multisite() && is_network_admin() ), self::class . '::clear_site_cache', array(), true );
+            // Multisite: keep existing behaviour (force clear across network). Single-site: enumerate detected language home URLs
+            // and clear each host/domain explicitly. This covers multilingual setups where each language uses its own domain.
+            if ( is_multisite() ) {
+                // Force running the clear on all blogs in the network (ignore per-site plugin activation) so "Clear All Languages" truly clears each site's cache.
+                self::each_site( is_multisite(), self::class . '::clear_site_cache', array(), true, true );
+            } else {
+                $cleared_urls = array();
+
+                // Gather language home URLs detected by known multilingual plugins or additional settings.
+                $lang_urls = self::get_language_home_urls();
+
+                // Store detected language URLs for debug/visibility in admin notice.
+                if ( is_array( $lang_urls ) ) {
+                    set_transient( 'cache_enabler_detected_lang_urls_' . get_current_user_id(), $lang_urls, MINUTE_IN_SECONDS );
+                } else {
+                    set_transient( 'cache_enabler_detected_lang_urls_' . get_current_user_id(), array(), MINUTE_IN_SECONDS );
+                }
+
+                if ( is_array( $lang_urls ) ) {
+                    foreach ( $lang_urls as $lu ) {
+                        if ( $lu && filter_var( $lu, FILTER_VALIDATE_URL ) && ! in_array( $lu, $cleared_urls, true ) ) {
+                            self::clear_page_cache_by_url( $lu, array( 'subpages' => 1 ) );
+                            $cleared_urls[] = $lu;
+                        }
+                    }
+                }
+
+                // Always clear the primary home URL as well.
+                $primary_home = rtrim( get_home_url(), '/' );
+                if ( ! in_array( $primary_home, $cleared_urls, true ) ) {
+                    self::clear_page_cache_by_url( $primary_home, array( 'subpages' => 1 ) );
+                    $cleared_urls[] = $primary_home;
+                }
+
+                if ( ! empty( $cleared_urls ) ) {
+                    set_transient( 'cache_enabler_cleared_urls_' . get_current_user_id(), $cleared_urls, MINUTE_IN_SECONDS );
+                } else {
+                    // Still store an empty cleared URLs list so admin can see detected values even when nothing cleared.
+                    set_transient( 'cache_enabler_cleared_urls_' . get_current_user_id(), $cleared_urls, MINUTE_IN_SECONDS );
+                }
+            }
+        } elseif ( $_GET['_action'] === 'clearlang' ) {
+            // Clear cache for a specific language URL passed via lang_url (urlencoded).
+            $cleared_urls = array();
+
+            if ( ! empty( $_GET['lang_url'] ) ) {
+                $lang_url = urldecode( wp_unslash( $_GET['lang_url'] ) );
+
+                // Normalize and ensure it's a URL or path under home.
+                if ( ! preg_match( '#^https?://#i', $lang_url ) ) {
+                    // If it's a path (starts with /) or a query-style, prepend home URL.
+                    if ( strpos( $lang_url, '/' ) === 0 ) {
+                        $lang_url = rtrim( get_home_url(), '/' ) . $lang_url;
+                    } else {
+                        // Maybe already encoded query (lang=...) — attempt to build URL.
+                        $lang_url = rtrim( get_home_url(), '/' ) . '/' . ltrim( $lang_url, '/' );
+                    }
+                }
+
+                if ( filter_var( $lang_url, FILTER_VALIDATE_URL ) ) {
+                    $parsed = parse_url( $lang_url );
+                    $host = isset( $parsed['host'] ) ? $parsed['host'] : '';
+                    $path = isset( $parsed['path'] ) ? $parsed['path'] : '/';
+
+                    // Try to resolve a blog ID for multisite domain/path mappings.
+                    if ( $host !== '' && is_multisite() ) {
+                        $blog_id = self::resolve_blog_id_from_url( $host, $path );
+
+                        if ( $blog_id && $blog_id !== 0 ) {
+                            // Use existing clear_site_cache logic which handles per-site clearing.
+                            self::clear_page_cache_by_site( (int) $blog_id, array( 'subpages' => 1 ) );
+                            $cleared_urls[] = $lang_url;
+                        } else {
+                            // No matching blog; fall back to clearing by URL (full purge of subpages).
+                            self::clear_page_cache_by_url( $lang_url, array( 'subpages' => 1 ) );
+                            $cleared_urls[] = $lang_url;
+                        }
+                    } else {
+                        // Single-site or no multisite; clear by URL.
+                        self::clear_page_cache_by_url( $lang_url, array( 'subpages' => 1 ) );
+                        $cleared_urls[] = $lang_url;
+                    }
+                }
+            }
+
+            if ( ! empty( $cleared_urls ) ) {
+                // Store cleared URLs for the admin notice for the current user.
+                set_transient( 'cache_enabler_cleared_urls_' . get_current_user_id(), $cleared_urls, MINUTE_IN_SECONDS );
+            }
+        } elseif ( $_GET['_action'] === 'clearlangurl' ) {
+            // Clear cache for current page on a specific language host. Expected params: lang_url (urlencoded) and page (urlencoded request path).
+            $cleared_urls = array();
+
+            if ( ! empty( $_GET['lang_url'] ) ) {
+                $lang_url = urldecode( wp_unslash( $_GET['lang_url'] ) );
+
+                // Normalize lang_url similar to clearlang handling.
+                if ( ! preg_match( '#^https?://#i', $lang_url ) ) {
+                    if ( strpos( $lang_url, '/' ) === 0 ) {
+                        $lang_url = rtrim( get_home_url(), '/' ) . $lang_url;
+                    } else {
+                        $lang_url = rtrim( get_home_url(), '/' ) . '/' . ltrim( $lang_url, '/' );
+                    }
+                }
+
+                // Prefer the post translation permalink over building a URL from the current request path.
+                $post_id = isset( $_GET['post_id'] ) ? absint( $_GET['post_id'] ) : self::get_current_page_post_id();
+                $lang_code = self::get_language_code_for_home_url( $lang_url );
+
+                if ( filter_var( $lang_url, FILTER_VALIDATE_URL ) ) {
+                    $target = '';
+
+                    if ( $post_id && $lang_code ) {
+                        $translated_id = self::get_translated_page_id_for_language( $post_id, $lang_code );
+                        if ( $translated_id ) {
+                            $permalink = get_permalink( $translated_id );
+                            if ( $permalink ) {
+                                $target = rtrim( $permalink, '/' );
+                            }
+                        }
+                    }
+
+                    if ( $target === '' && $post_id ) {
+                        $current_permalink = get_permalink( $post_id );
+                        if ( $current_permalink ) {
+                            $target = rtrim( $current_permalink, '/' );
+                        }
+                    }
+
+                    // Fallback: if no permalink could be resolved, avoid reusing the current request path because
+                    // it can point to the wrong language/domain and generate invalid 404 targets.
+                    if ( $target === '' ) {
+                        $target = rtrim( $lang_url, '/' );
+                    }
+
+                    self::clear_page_cache_by_url( $target );
+                    $cleared_urls[] = $target;
+                }
+            }
+
+            if ( ! empty( $cleared_urls ) ) {
+                set_transient( 'cache_enabler_cleared_urls_' . get_current_user_id(), $cleared_urls, MINUTE_IN_SECONDS );
+            }
+        } elseif ( $_GET['_action'] === 'cleartranslations' ) {
+            $cleared_urls = array();
+            $post_id = isset( $_GET['post_id'] ) ? absint( $_GET['post_id'] ) : 0;
+
+            if ( $post_id ) {
+                $translation_ids = self::get_post_translation_ids( $post_id );
+
+                if ( empty( $translation_ids ) ) {
+                    $translation_ids = array( $post_id );
+                }
+
+                foreach ( $translation_ids as $translation_id ) {
+                    $translation_url = get_permalink( $translation_id );
+                    if ( $translation_url ) {
+                        $translation_url = rtrim( $translation_url, '/' );
+                        if ( ! in_array( $translation_url, $cleared_urls, true ) ) {
+                            self::clear_page_cache_by_url( $translation_url );
+                            $cleared_urls[] = $translation_url;
+                        }
+                    }
+                }
+            } else {
+                // No post ID available — attempt to clear translations by mapping the current request path
+                // onto each detected language home URL. This is useful for front page or non-post URLs.
+                $request_uri = isset( $_SERVER['REQUEST_URI'] ) ? Cache_Enabler_Engine::sanitize_server_input( $_SERVER['REQUEST_URI'], false ) : '';
+                // Remove query string — translations mapping should target path only.
+                $request_path = (string) parse_url( $request_uri, PHP_URL_PATH );
+
+                if ( $request_path === '' ) {
+                    $request_path = '/';
+                }
+
+                $lang_homes = self::get_language_home_urls();
+
+                foreach ( (array) $lang_homes as $lh ) {
+                    if ( ! $lh || ! filter_var( $lh, FILTER_VALIDATE_URL ) ) {
+                        continue;
+                    }
+
+                    $target = rtrim( $lh, '/' ) . $request_path;
+                    // Normalize trailing slash removal
+                    $target = rtrim( $target, '/' );
+
+                    if ( ! in_array( $target, $cleared_urls, true ) ) {
+                        self::clear_page_cache_by_url( $target );
+                        $cleared_urls[] = $target;
+                    }
+                }
+            }
+
+            if ( ! empty( $cleared_urls ) ) {
+                set_transient( 'cache_enabler_cleared_urls_' . get_current_user_id(), $cleared_urls, MINUTE_IN_SECONDS );
+            }
         }
 
         // Redirect to the same page.
@@ -1355,6 +1696,51 @@ final class Cache_Enabler {
         }
 
         exit;
+    }
+
+    /**
+     * Resolve a multisite blog ID for a given host and path.
+     *
+     * Tries get_blog_id_from_url() first (if available), then falls back to iterating get_sites()
+     * to support domain-mapped multisite setups.
+     *
+     * @param string $host Hostname to match.
+     * @param string $path Path to match.
+     * @return int|false Blog ID if found, otherwise false.
+     */
+    private static function resolve_blog_id_from_url( $host, $path ) {
+        $host = strtolower( (string) $host );
+        $path = '/' . ltrim( (string) $path, '/' );
+
+        if ( function_exists( 'get_blog_id_from_url' ) ) {
+            $bid = get_blog_id_from_url( $host, $path );
+            if ( $bid && $bid !== 0 ) {
+                return (int) $bid;
+            }
+        }
+
+        if ( is_multisite() && function_exists( 'get_sites' ) ) {
+            $sites = get_sites();
+            foreach ( $sites as $site ) {
+                $site_domain = isset( $site->domain ) ? strtolower( $site->domain ) : '';
+                $site_path   = isset( $site->path ) ? '/' . ltrim( $site->path, '/' ) : '/';
+                // Normalize domain for comparison (ignore leading www.)
+                $cmp_site_domain = preg_replace( '/^www\./', '', $site_domain );
+                $cmp_host = preg_replace( '/^www\./', '', $host );
+
+                if ( $cmp_site_domain === $cmp_host ) {
+                    // If site path is root or lang path matches start of requested path, accept.
+                    if ( $site_path === '/' || strpos( $path, rtrim( $site_path, '/' ) ) === 0 || strpos( $path, $site_path ) === 0 ) {
+                        $site_id = isset( $site->blog_id ) ? $site->blog_id : ( isset( $site->id ) ? $site->id : 0 );
+                        if ( $site_id ) {
+                            return (int) $site_id;
+                        }
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1378,6 +1764,35 @@ final class Cache_Enabler {
             );
 
             delete_transient( self::get_cache_cleared_transient_name() );
+        }
+
+        // Show detected language URLs (debug visibility)
+        $detected_urls_transient = get_transient( 'cache_enabler_detected_lang_urls_' . get_current_user_id() );
+        if ( is_array( $detected_urls_transient ) ) {
+            $detected_items = array_map( 'esc_url', $detected_urls_transient );
+            echo '<div class="notice notice-info is-dismissible"><p><strong>' . esc_html__( 'Detected language home URLs:', 'cache-enabler' ) . '</strong></p><ul>';
+            if ( empty( $detected_items ) ) {
+                echo '<li>' . esc_html__( 'No language URLs detected', 'cache-enabler' ) . '</li>';
+            } else {
+                foreach ( $detected_items as $u ) {
+                    printf( '<li>%s</li>', esc_html( $u ) );
+                }
+            }
+            echo '</ul></div>';
+
+            delete_transient( 'cache_enabler_detected_lang_urls_' . get_current_user_id() );
+        }
+
+        $cleared_urls_transient = get_transient( 'cache_enabler_cleared_urls_' . get_current_user_id() );
+        if ( ! empty( $cleared_urls_transient ) && is_array( $cleared_urls_transient ) ) {
+            $items = array_map( 'esc_url', $cleared_urls_transient );
+            echo '<div class="notice notice-success is-dismissible"><p><strong>' . esc_html__( 'Language cache cleared for:', 'cache-enabler' ) . '</strong></p><ul>';
+            foreach ( $items as $u ) {
+                printf( '<li>%s</li>', esc_html( $u ) );
+            }
+            echo '</ul></div>';
+
+            delete_transient( 'cache_enabler_cleared_urls_' . get_current_user_id() );
         }
     }
 
@@ -1989,7 +2404,684 @@ final class Cache_Enabler {
             }
         }
 
-        self::clear_page_cache_by_url( get_home_url( $blog_id ), $args );
+        $cleared_urls = array();
+
+        // Helper args for per-language full purge (clear subpages).
+        $lang_args = is_array( $args ) ? $args : array();
+        $lang_args['subpages'] = 1;
+
+        // If enabled, clear language-specific caches when a multilingual plugin is present.
+        if ( ! empty( Cache_Enabler_Engine::$settings['clear_language_caches'] ) ) {
+            $site_home = rtrim( get_home_url( $blog_id ), '/' );
+
+            foreach ( self::get_language_home_urls( $blog_id ) as $lang_url ) {
+                if ( $lang_url !== $site_home && ! in_array( $lang_url, $cleared_urls, true ) ) {
+                    self::clear_page_cache_by_url( $lang_url, $lang_args );
+                    $cleared_urls[] = $lang_url;
+                }
+            }
+
+            if ( ! in_array( $site_home, $cleared_urls, true ) ) {
+                self::clear_page_cache_by_url( $site_home, $lang_args );
+                $cleared_urls[] = $site_home;
+            }
+        }
+    }
+
+    /**
+     * Get all known language URLs and labels for a site.
+     *
+     * @param int|null $blog_id Optional blog ID to use when building URLs. Default null (current site).
+     * @return array<string, string> Map of language URL to display label.
+     */
+    private static function get_language_items( $blog_id = null ) {
+        $language_items = array();
+        $blog_id = ( $blog_id !== null ) ? (int) $blog_id : null;
+        $home_url = $blog_id ? rtrim( get_home_url( $blog_id ), '/' ) : rtrim( get_home_url(), '/' );
+        $add_item = static function( $url, $label = '' ) use ( &$language_items ) {
+            $url = rtrim( (string) $url, '/' );
+            if ( $url === '' ) {
+                return;
+            }
+
+            $label = $label !== '' ? (string) $label : $url;
+            if ( ! isset( $language_items[ $url ] ) ) {
+                $language_items[ $url ] = $label;
+            }
+        };
+
+        if ( has_filter( 'wpml_active_languages' ) || function_exists( 'icl_get_languages' ) ) {
+            $wpml_languages = has_filter( 'wpml_active_languages' ) ? apply_filters( 'wpml_active_languages', null, array( 'skip_missing' => 0 ) ) : ( function_exists( 'icl_get_languages' ) ? icl_get_languages( 'skip_missing=0' ) : null );
+
+            if ( is_array( $wpml_languages ) ) {
+                foreach ( $wpml_languages as $lang ) {
+                    $url = ! empty( $lang['url'] ) ? $lang['url'] : ( ! empty( $lang['translated_home'] ) ? $lang['translated_home'] : '' );
+                    $label = ! empty( $lang['native_name'] ) ? $lang['native_name'] : ( ! empty( $lang['translated_name'] ) ? $lang['translated_name'] : ( ! empty( $lang['english_name'] ) ? $lang['english_name'] : '' ) );
+                    $code = ! empty( $lang['language_code'] ) ? $lang['language_code'] : ( ! empty( $lang['code'] ) ? $lang['code'] : '' );
+
+                    if ( $url !== '' ) {
+                        $add_item( $url, $label !== '' ? $label : $code );
+                    } elseif ( $code !== '' ) {
+                        $add_item( rtrim( add_query_arg( 'lang', $code, $home_url ), '/' ), $label !== '' ? $label : $code );
+                    }
+                }
+            }
+        }
+
+        if ( function_exists( 'pll_languages_list' ) && function_exists( 'pll_home_url' ) ) {
+            foreach ( (array) pll_languages_list() as $pll_lang ) {
+                $url = pll_home_url( $pll_lang );
+                if ( $url ) {
+                    $add_item( $url, $pll_lang );
+                }
+            }
+        }
+
+        if ( function_exists( 'qtranxf_getSortedLanguages' ) ) {
+            foreach ( (array) qtranxf_getSortedLanguages() as $v ) {
+                $code = is_string( $v ) ? $v : ( is_array( $v ) && ! empty( $v['code'] ) ? $v['code'] : '' );
+                if ( $code !== '' ) {
+                    $add_item( rtrim( get_home_url( $blog_id ), '/' ) . '/' . ltrim( $code, '/' ), $code );
+                    $add_item( rtrim( add_query_arg( 'lang', $code, $home_url ), '/' ), $code );
+                }
+            }
+
+            // qTranslate-X: try to detect language-specific domains if configured (domain per language).
+            // qTranslate-X exposes a global $q_config which may contain domain/URL values. Scan it defensively
+            // and add any discovered absolute URLs or domain-like strings as language home URLs.
+            if ( isset( $GLOBALS['q_config'] ) ) {
+                $qconf = $GLOBALS['q_config'];
+                // Convert object to array of properties if needed.
+                $qvars = is_object( $qconf ) ? get_object_vars( $qconf ) : (array) $qconf;
+
+                foreach ( $qvars as $k => $v ) {
+                    // If value is a string, try several heuristics:
+                    if ( is_string( $v ) ) {
+                        $s = trim( $v );
+
+                        // Absolute URL with scheme.
+                        if ( preg_match( '#^https?://#i', $s ) ) {
+                            $add_item( rtrim( $s, '/' ), (string) $k );
+                            continue;
+                        }
+
+                        // Domain-like string (e.g. vannerie.ch or vannerie.ch/fr) without scheme.
+                        if ( preg_match( '#^[\w\-\.]+\.[a-z]{2,}(/.*)?$#i', $s ) ) {
+                            // If it starts with a slash it's a path -> build relative to home_url.
+                            if ( strpos( $s, '/' ) === 0 ) {
+                                $candidate = rtrim( $home_url, '/' ) . $s;
+                            } else {
+                                // Assume https if no scheme provided.
+                                $candidate = 'https://' . $s;
+                            }
+
+                            $add_item( rtrim( $candidate, '/' ), (string) $k );
+                            continue;
+                        }
+
+                        // If it's something like '/de' or 'de', fall back to prefix handling elsewhere.
+                    }
+
+                    // If value is an array/object, inspect its members for URL-like values and language-keyed mappings.
+                    if ( is_array( $v ) || is_object( $v ) ) {
+                        $arr = (array) $v;
+
+                        // First pass: look for obvious URL-like values.
+                        foreach ( $arr as $kk => $vv ) {
+                            if ( is_string( $vv ) ) {
+                                $s = trim( $vv );
+
+                                if ( preg_match( '#^https?://#i', $s ) ) {
+                                    $label = is_string( $kk ) ? $kk : $k;
+                                    $add_item( rtrim( $s, '/' ), (string) $label );
+                                    continue;
+                                }
+
+                                if ( preg_match( '#^[\w\-\.]+\.[a-z]{2,}(/.*)?$#i', $s ) ) {
+                                    $label = is_string( $kk ) ? $kk : $k;
+                                    $candidate = ( strpos( $s, '/' ) === 0 ) ? rtrim( $home_url, '/' ) . $s : 'https://' . $s;
+                                    $add_item( rtrim( $candidate, '/' ), (string) $label );
+                                    continue;
+                                }
+
+                                if ( in_array( $kk, array( 'home', 'url', 'siteurl', 'domain' ), true ) && $s !== '' ) {
+                                    // Build absolute URL if necessary.
+                                    if ( preg_match( '#^https?://#i', $s ) ) {
+                                        $add_item( rtrim( $s, '/' ), (string) $kk );
+                                    } elseif ( strpos( $s, '/' ) === 0 ) {
+                                        $add_item( rtrim( $home_url, '/' ) . $s, (string) $kk );
+                                    } else {
+                                        $add_item( rtrim( 'https://' . $s, '/' ), (string) $kk );
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // Second pass: if the array appears to be keyed by language codes, treat keys as codes and values as domains/paths.
+                        foreach ( $arr as $kk => $vv ) {
+                            if ( is_string( $kk ) && preg_match( '/^[a-z]{2}(?:-[A-Z]{2})?$/', $kk ) && is_string( $vv ) ) {
+                                $s = trim( $vv );
+                                if ( $s === '' ) {
+                                    continue;
+                                }
+
+                                if ( preg_match( '#^https?://#i', $s ) ) {
+                                    $add_item( rtrim( $s, '/' ), (string) $kk );
+                                } elseif ( preg_match( '#^[\w\-\.]+\.[a-z]{2,}(/.*)?$#i', $s ) ) {
+                                    $add_item( rtrim( 'https://' . $s, '/' ), (string) $kk );
+                                } elseif ( strpos( $s, '/' ) === 0 ) {
+                                    $add_item( rtrim( $home_url, '/' ) . $s, (string) $kk );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if ( function_exists( 'trp_get_available_languages' ) ) {
+            foreach ( (array) trp_get_available_languages() as $trp_lang ) {
+                $code = is_array( $trp_lang ) && ! empty( $trp_lang['slug'] ) ? $trp_lang['slug'] : ( is_string( $trp_lang ) ? $trp_lang : '' );
+                if ( $code === '' ) {
+                    continue;
+                }
+
+                $url = function_exists( 'trp_get_home_url' ) ? trp_get_home_url( $code ) : rtrim( $home_url, '/' ) . '/' . ltrim( $code, '/' );
+                $add_item( $url, $code );
+            }
+        } elseif ( class_exists( 'TRP_Translate_Press' ) && method_exists( 'TRP_Translate_Press', 'get_settings' ) ) {
+            $trp = TRP_Translate_Press::get_instance();
+            if ( method_exists( $trp, 'get_languages' ) ) {
+                foreach ( (array) $trp->get_languages() as $code => $meta ) {
+                    $add_item( rtrim( $home_url, '/' ) . '/' . ltrim( $code, '/' ), (string) $code );
+                }
+            }
+        }
+
+        if ( defined( 'WEGLOT_VERSION' ) || function_exists( 'weglot_get_current_language' ) || class_exists( 'Weglot' ) ) {
+            if ( function_exists( 'weglot_get_languages' ) ) {
+                foreach ( (array) weglot_get_languages() as $code ) {
+                    $add_item( rtrim( add_query_arg( 'lang', $code, $home_url ), '/' ), (string) $code );
+                }
+            }
+        }
+
+        if ( ! empty( Cache_Enabler_Engine::$settings['additional_language_urls'] ) ) {
+            foreach ( preg_split( '/\r\n|\r|\n/', (string) Cache_Enabler_Engine::$settings['additional_language_urls'] ) as $line ) {
+                $line = trim( (string) $line );
+                if ( $line === '' ) {
+                    continue;
+                }
+
+                if ( stripos( $line, 'lang:' ) === 0 || stripos( $line, 'code:' ) === 0 ) {
+                    $parts = explode( ':', $line, 2 );
+                    $code  = trim( $parts[1] );
+                    if ( $code !== '' ) {
+                        $add_item( rtrim( add_query_arg( 'lang', $code, $home_url ), '/' ), $code );
+                    }
+                    continue;
+                }
+
+                if ( preg_match( '#^https?://#i', $line ) ) {
+                    $add_item( rtrim( $line, '/' ), $line );
+                } elseif ( strpos( $line, '/' ) === 0 ) {
+                    $add_item( rtrim( $home_url, '/' ) . rtrim( $line, '/' ), $line );
+                } else {
+                    $add_item( rtrim( add_query_arg( 'lang', $line, $home_url ), '/' ), $line );
+                }
+            }
+        }
+
+        // Post-process detected language items to remove obvious noise and prefer pretty URLs.
+        // 1) Remove items that point to static assets (icons, images, fonts, etc.).
+        // 2) Prefer prefix-style language URLs (/de) over query-style (?lang=de) when both exist.
+        if ( ! empty( $language_items ) ) {
+            // Remove static asset URLs.
+            $filtered = array();
+            $asset_ext_pattern = '/\.(png|jpg|jpeg|svg|gif|ico|css|js|map|woff2?|eot|ttf|otf|pdf)(?:\?.*)?$/i';
+
+            foreach ( $language_items as $url => $label ) {
+                // If url ends with asset extension, skip it.
+                if ( preg_match( $asset_ext_pattern, $url ) ) {
+                    continue;
+                }
+
+                $filtered[ $url ] = $label;
+            }
+
+            // Prefer prefix (/de) over query (?lang=de) when both exist for same host.
+            foreach ( $filtered as $url => $label ) {
+                $parsed = wp_parse_url( $url );
+                if ( empty( $parsed ) ) {
+                    continue;
+                }
+
+                // If query contains lang=CODE and there's a corresponding /CODE path, remove the query variant.
+                if ( ! empty( $parsed['query'] ) && preg_match( '/(?:^|&)lang=([^&]+)/', $parsed['query'], $m ) ) {
+                    $code = $m[1];
+                    $host = isset( $parsed['host'] ) ? $parsed['host'] : '';
+                    $scheme = isset( $parsed['scheme'] ) ? $parsed['scheme'] . '://' : 'https://';
+                    $candidate_path = rtrim( $scheme . $host . '/' . ltrim( $code, '/' ), '/' );
+
+                    if ( isset( $filtered[ $candidate_path ] ) ) {
+                        unset( $filtered[ $url ] );
+                    }
+                }
+            }
+
+            $language_items = $filtered;
+
+            // Prefer domain-per-language when available: group detected URLs by language code (from label, path, or query)
+            $home_parsed = wp_parse_url( $home_url );
+            $home_host = isset( $home_parsed['host'] ) ? $home_parsed['host'] : '';
+
+            $by_code = array();
+            foreach ( $language_items as $u => $lbl ) {
+                $code = false;
+
+                // Label looks like a language code (eg. 'de', 'fr' or 'en-US').
+                if ( is_string( $lbl ) && preg_match( '/^[a-z]{2}(?:-[A-Z]{2})?$/', $lbl ) ) {
+                    $code = $lbl;
+                }
+
+                // Path like /fr or /de
+                if ( ! $code ) {
+                    $p = wp_parse_url( $u );
+                    if ( ! empty( $p['path'] ) ) {
+                        $parts = explode( '/', trim( $p['path'], '/' ) );
+                        if ( count( $parts ) === 1 && preg_match( '/^[a-z]{2}(?:-[A-Z]{2})?$/', $parts[0] ) ) {
+                            $code = $parts[0];
+                        }
+                    }
+
+                    if ( ! $code && ! empty( $p['query'] ) && preg_match( '/(?:^|&)lang=([^&]+)/', $p['query'], $m2 ) ) {
+                        $code = $m2[1];
+                    }
+                }
+
+                // Last resort: plugin-specific detection.
+                if ( ! $code ) {
+                    $maybe = self::get_language_code_for_home_url( $u );
+                    if ( $maybe ) {
+                        $code = $maybe;
+                    }
+                }
+
+                if ( $code ) {
+                    $by_code[ $code ][] = $u;
+                } else {
+                    $by_code['_unknown'][] = $u;
+                }
+            }
+
+            $final = array();
+            foreach ( $by_code as $code => $urls ) {
+                if ( $code === '_unknown' ) {
+                    foreach ( $urls as $uu ) {
+                        $final[ $uu ] = $language_items[ $uu ];
+                    }
+                    continue;
+                }
+
+                // If any url for this code uses a different host than home_host, prefer those external host urls.
+                $external = array();
+                foreach ( $urls as $uu ) {
+                    $p = wp_parse_url( $uu );
+                    $host = isset( $p['host'] ) ? $p['host'] : '';
+                    if ( $host !== '' && strtolower( $host ) !== strtolower( $home_host ) ) {
+                        $external[] = $uu;
+                    }
+                }
+
+                if ( ! empty( $external ) ) {
+                    foreach ( $external as $uu ) {
+                        $final[ $uu ] = $language_items[ $uu ];
+                    }
+                } else {
+                    foreach ( $urls as $uu ) {
+                        $final[ $uu ] = $language_items[ $uu ];
+                    }
+                }
+            }
+
+            $language_items = $final;
+
+            // If the site home URL duplicates a language that also has a path on the same host
+            // (e.g., /de present and the home host is korbundstuhl.ch), prefer the language path
+            // and remove the bare home URL from the language list to avoid duplication.
+            $site_home = rtrim( $home_url, '/' );
+            $site_parsed = wp_parse_url( $site_home );
+            $site_host = isset( $site_parsed['host'] ) ? strtolower( $site_parsed['host'] ) : '';
+
+            if ( $site_host && isset( $by_code ) && is_array( $by_code ) ) {
+                // Determine probable default locale language code for the site (e.g., 'de' from 'de_CH').
+                $locale = get_locale();
+                $default_code = '';
+                if ( is_string( $locale ) && preg_match( '/^([a-z]{2})(?:[_-][A-Z]{2})?$/', $locale, $ml ) ) {
+                    $default_code = $ml[1];
+                }
+
+                if ( $default_code && isset( $by_code[ $default_code ] ) ) {
+                    // If any of the default_code urls use the same host as home and are not the bare home, prefer them.
+                    $prefer_path = false;
+                    foreach ( $by_code[ $default_code ] as $u ) {
+                        $p = wp_parse_url( $u );
+                        $h = isset( $p['host'] ) ? strtolower( $p['host'] ) : '';
+                        $path = isset( $p['path'] ) ? trim( $p['path'], '/' ) : '';
+                        if ( $h === $site_host && $path !== '' ) {
+                            $prefer_path = true;
+                            break;
+                        }
+                    }
+
+                    if ( $prefer_path ) {
+                        foreach ( $language_items as $u => $lbl ) {
+                            if ( rtrim( $u, '/' ) === $site_home ) {
+                                unset( $language_items[ $u ] );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return $language_items;
+    }
+
+    /**
+     * Get language home URLs detected for the current site (or optional blog_id).
+     *
+     * This mirrors the detection logic used in clear_page_cache_by_site but returns
+     * an array of language home URLs instead of clearing them immediately. Useful for
+     * single-site multilingual setups with different domains per language.
+     *
+     * @param int|null $blog_id Optional blog ID to use when building home URLs. Default null (current site).
+     * @return string[] Array of language home URLs (without trailing slash).
+     */
+    private static function get_language_home_urls( $blog_id = null ) {
+        return array_keys( self::get_language_items( $blog_id ) );
+    }
+
+    /**
+     * Get the current page/post ID when available.
+     *
+     * @return int Current post/page ID or 0.
+     */
+    private static function get_current_page_post_id() {
+        // Prefer the queried object when on a singular view.
+        if ( is_singular() ) {
+            return (int) get_queried_object_id();
+        }
+
+        // Try resolving by URL (works for pretty and non-pretty setups, and for many front-page configurations).
+        if ( function_exists( 'url_to_postid' ) ) {
+            $request_uri = isset( $_SERVER['REQUEST_URI'] ) ? Cache_Enabler_Engine::sanitize_server_input( $_SERVER['REQUEST_URI'], false ) : '';
+            $request_url = home_url( $request_uri );
+            $resolved = (int) url_to_postid( $request_url );
+            if ( $resolved ) {
+                return $resolved;
+            }
+        }
+
+        // If the site uses a static front page, return that page's ID as a fallback so front page actions are available.
+        if ( is_front_page() ) {
+            $front_id = get_option( 'page_on_front' );
+            if ( $front_id ) {
+                return (int) $front_id;
+            }
+        }
+
+        return 0;
+    }
+
+    /**
+    * Resolve all translated post IDs for a given post.
+    *
+    * @param int $post_id Source post ID.
+    * @return int[] Unique translated post IDs.
+    */
+    private static function get_post_translation_ids( $post_id ) {
+       $post_id = (int) $post_id;
+       $ids = array();
+
+       if ( ! $post_id ) {
+           return $ids;
+       }
+
+       $post_type = get_post_type( $post_id );
+
+       if ( function_exists( 'pll_get_post_translations' ) ) {
+           $translations = pll_get_post_translations( $post_id );
+           if ( is_array( $translations ) ) {
+               foreach ( $translations as $translated_id ) {
+                   $translated_id = (int) $translated_id;
+                   if ( $translated_id && ! in_array( $translated_id, $ids, true ) ) {
+                       $ids[] = $translated_id;
+                   }
+               }
+           }
+       }
+
+       if ( has_filter( 'wpml_active_languages' ) || function_exists( 'icl_get_languages' ) ) {
+           $wpml_languages = null;
+
+           if ( has_filter( 'wpml_active_languages' ) ) {
+               $wpml_languages = apply_filters( 'wpml_active_languages', null, array( 'skip_missing' => 0 ) );
+           } elseif ( function_exists( 'icl_get_languages' ) ) {
+               $wpml_languages = icl_get_languages( 'skip_missing=0' );
+           }
+
+           if ( is_array( $wpml_languages ) ) {
+               foreach ( $wpml_languages as $lang ) {
+                   $code = ! empty( $lang['language_code'] ) ? $lang['language_code'] : ( ! empty( $lang['code'] ) ? $lang['code'] : '' );
+                   if ( ! $code ) {
+                       continue;
+                   }
+
+                   $translated_id = apply_filters( 'wpml_object_id', $post_id, $post_type, false, $code );
+                   $translated_id = (int) $translated_id;
+
+                   if ( $translated_id && $translated_id !== $post_id && ! in_array( $translated_id, $ids, true ) ) {
+                       $ids[] = $translated_id;
+                   }
+               }
+           }
+       }
+
+       // Always include the source post ID so callers receive at least the original post.
+       $ids[] = $post_id;
+
+       return array_values( array_unique( $ids ) );
+    }
+
+    /**
+    * Resolve the translated post ID for a given page and language code.
+     *
+     * @param int    $post_id   Source post ID.
+     * @param string $lang_code Language code, e.g. 'fr'.
+     * @return int Translated post ID or 0.
+     */
+    private static function get_translated_page_id_for_language( $post_id, $lang_code ) {
+        $post_id = (int) $post_id;
+        $lang_code = (string) $lang_code;
+
+        if ( ! $post_id || $lang_code === '' ) {
+            return 0;
+        }
+
+        $post_type = get_post_type( $post_id );
+
+        if ( has_filter( 'wpml_object_id' ) || function_exists( 'icl_object_id' ) ) {
+            $translated_id = apply_filters( 'wpml_object_id', $post_id, $post_type, false, $lang_code );
+            if ( $translated_id ) {
+                return (int) $translated_id;
+            }
+        }
+
+        if ( function_exists( 'pll_get_post' ) ) {
+            $translated_id = pll_get_post( $post_id, $lang_code );
+            if ( $translated_id ) {
+                return (int) $translated_id;
+            }
+        }
+
+        // TranslatePress / Weglot / custom plugins: best effort if they expose a translation API.
+        if ( function_exists( 'trp_get_translation' ) ) {
+            $translated_id = trp_get_translation( $post_id, $lang_code );
+            if ( $translated_id ) {
+                return (int) $translated_id;
+            }
+        }
+
+        return 0;
+    }
+
+    /**
+     * Try to determine a language code for a given language home URL.
+     * Searches WPML, Polylang, qTranslate-X, TranslatePress and additional settings.
+     *
+     * @param string $home_url Language home URL to match.
+     * @return string|false Language code string if found, otherwise false.
+     */
+    private static function get_language_code_for_home_url( $home_url ) {
+        $home_url = rtrim( (string) $home_url, '/' );
+
+        // WPML
+        if ( has_filter( 'wpml_active_languages' ) || function_exists( 'icl_get_languages' ) ) {
+            $wpml_languages = null;
+
+            if ( has_filter( 'wpml_active_languages' ) ) {
+                $wpml_languages = apply_filters( 'wpml_active_languages', null, array( 'skip_missing' => 0 ) );
+            } elseif ( function_exists( 'icl_get_languages' ) ) {
+                $wpml_languages = icl_get_languages( 'skip_missing=0' );
+            }
+
+            if ( is_array( $wpml_languages ) ) {
+                foreach ( $wpml_languages as $lang ) {
+                    $url = '';
+                    $code = '';
+
+                    if ( ! empty( $lang['url'] ) ) {
+                        $url = rtrim( $lang['url'], '/' );
+                    } elseif ( ! empty( $lang['translated_home'] ) ) {
+                        $url = rtrim( $lang['translated_home'], '/' );
+                    }
+
+                    if ( ! empty( $lang['language_code'] ) ) {
+                        $code = $lang['language_code'];
+                    } elseif ( ! empty( $lang['code'] ) ) {
+                        $code = $lang['code'];
+                    }
+
+                    if ( $url !== '' && $code !== '' && $url === $home_url ) {
+                        return $code;
+                    }
+                }
+            }
+        }
+
+        // Polylang
+        if ( function_exists( 'pll_languages_list' ) && function_exists( 'pll_home_url' ) ) {
+            $polylang_langs = pll_languages_list();
+
+            if ( is_array( $polylang_langs ) ) {
+                foreach ( $polylang_langs as $pll_lang ) {
+                    $url = pll_home_url( $pll_lang );
+                    if ( $url ) {
+                        $url = rtrim( $url, '/' );
+                        if ( $url === $home_url ) {
+                            return $pll_lang;
+                        }
+                    }
+                }
+            }
+        }
+
+        // qTranslate-X: try common candidates (prefix or query)
+        if ( function_exists( 'qtranxf_getSortedLanguages' ) ) {
+            $qlangs = qtranxf_getSortedLanguages();
+            if ( is_array( $qlangs ) ) {
+                foreach ( $qlangs as $k => $v ) {
+                    $code = is_string( $v ) ? $v : ( is_array( $v ) && ! empty( $v['code'] ) ? $v['code'] : '' );
+                    if ( $code ) {
+                        $c1 = rtrim( get_home_url(), '/' ) . '/' . ltrim( $code, '/' );
+                        $c2 = rtrim( add_query_arg( 'lang', $code, get_home_url() ), '/' );
+                        if ( $c1 === $home_url || $c2 === $home_url ) {
+                            return $code;
+                        }
+                    }
+                }
+            }
+        }
+
+        // TranslatePress
+        if ( function_exists( 'trp_get_available_languages' ) ) {
+            $trp_langs = trp_get_available_languages();
+            if ( is_array( $trp_langs ) ) {
+                foreach ( $trp_langs as $trp_lang ) {
+                    $code = is_array( $trp_lang ) && ! empty( $trp_lang['slug'] ) ? $trp_lang['slug'] : ( is_string( $trp_lang ) ? $trp_lang : '' );
+                    if ( $code ) {
+                        if ( function_exists( 'trp_get_home_url' ) ) {
+                            $url = rtrim( trp_get_home_url( $code ), '/' );
+                        } else {
+                            $url = rtrim( get_home_url(), '/' ) . '/' . ltrim( $code, '/' );
+                        }
+
+                        if ( $url === $home_url ) {
+                            return $code;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Weglot
+        if ( function_exists( 'weglot_get_languages' ) ) {
+            $weglot_langs = weglot_get_languages();
+            if ( is_array( $weglot_langs ) ) {
+                foreach ( $weglot_langs as $code ) {
+                    $url = rtrim( add_query_arg( 'lang', $code, get_home_url() ), '/' );
+                    if ( $url === $home_url ) {
+                        return $code;
+                    }
+                }
+            }
+        }
+
+        // Additional custom language URLs: lines may be full URLs or codes
+        if ( ! empty( Cache_Enabler_Engine::$settings['additional_language_urls'] ) ) {
+            $lines = preg_split( '/\r\n|\r|\n/', (string) Cache_Enabler_Engine::$settings['additional_language_urls'] );
+            foreach ( $lines as $line ) {
+                $line = trim( $line );
+                if ( $line === '' ) {
+                    continue;
+                }
+
+                if ( preg_match( '#^https?://#i', $line ) ) {
+                    if ( rtrim( $line, '/' ) === $home_url ) {
+                        // No code known here — cannot determine a language code for this URL.
+                        // Return false to keep the function's return type consistent (string|false).
+                        return false;
+                    }
+                } elseif ( stripos( $line, 'lang:' ) === 0 || stripos( $line, 'code:' ) === 0 ) {
+                    $parts = explode( ':', $line, 2 );
+                    $code  = trim( $parts[1] );
+                    $candidate = rtrim( add_query_arg( 'lang', $code, get_home_url() ), '/' );
+                    if ( $candidate === $home_url ) {
+                        return $code;
+                    }
+                } else {
+                    // Treat as code
+                    $candidate = rtrim( add_query_arg( 'lang', $line, get_home_url() ), '/' );
+                    if ( $candidate === $home_url ) {
+                        return $line;
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -2532,6 +3624,7 @@ final class Cache_Enabler {
             'clear_site_cache_on_saved_term'     => (int) ( ! empty( $settings['clear_site_cache_on_saved_term'] ) ),
             'clear_site_cache_on_saved_user'     => (int) ( ! empty( $settings['clear_site_cache_on_saved_user'] ) ),
             'clear_site_cache_on_changed_plugin' => (int) ( ! empty( $settings['clear_site_cache_on_changed_plugin'] ) ),
+            'clear_language_caches'              => (int) ( ! empty( $settings['clear_language_caches'] ) ),
             'convert_image_urls_to_webp'         => (int) ( ! empty( $settings['convert_image_urls_to_webp'] ) ),
             'mobile_cache'                       => (int) ( ! empty( $settings['mobile_cache'] ) ),
             'compress_cache'                     => (int) ( ! empty( $settings['compress_cache'] ) ),
@@ -2541,6 +3634,7 @@ final class Cache_Enabler {
             'excluded_page_paths'                => (string) self::validate_regex( $settings['excluded_page_paths'] ),
             'excluded_query_strings'             => (string) self::validate_regex( $settings['excluded_query_strings'] ),
             'excluded_cookies'                   => (string) self::validate_regex( $settings['excluded_cookies'] ),
+            'additional_language_urls'           => (string) sanitize_textarea_field( $settings['additional_language_urls'] ),
         ), self::get_default_settings( 'system' ) );
 
         if ( ! empty( $settings['clear_site_cache_on_saved_settings'] ) ) {
@@ -2649,6 +3743,20 @@ final class Cache_Enabler {
                                 <label for="cache_enabler_clear_site_cache_on_changed_plugin">
                                     <input name="cache_enabler[clear_site_cache_on_changed_plugin]" type="checkbox" id="cache_enabler_clear_site_cache_on_changed_plugin" value="1" <?php checked( '1', Cache_Enabler_Engine::$settings['clear_site_cache_on_changed_plugin'] ); ?> />
                                     <?php esc_html_e( 'Clear the site cache if a plugin has been activated or deactivated.', 'cache-enabler' ); ?>
+                                </label>
+
+                                <br />
+
+                                <label for="cache_enabler_clear_language_caches">
+                                    <input name="cache_enabler[clear_language_caches]" type="checkbox" id="cache_enabler_clear_language_caches" value="1" <?php checked( '1', Cache_Enabler_Engine::$settings['clear_language_caches'] ); ?> />
+                                    <?php esc_html_e( 'Also clear caches for other languages when clearing the site cache (for multilingual plugins such as WPML and Polylang).', 'cache-enabler' ); ?>
+                                </label>
+
+                                <br />
+
+                                <label for="cache_enabler_additional_language_urls">
+                                    <textarea name="cache_enabler[additional_language_urls]" id="cache_enabler_additional_language_urls" rows="4" cols="60" class="large-text code"><?php echo esc_textarea( Cache_Enabler_Engine::$settings['additional_language_urls'] ); ?></textarea>
+                                    <p class="description"><?php esc_html_e( 'Optional: add extra language home URLs or language codes (one per line). For language codes prefix with "lang:" or omit the prefix to use ?lang=CODE. Example: lang:de or https://example.com/de/.', 'cache-enabler' ); ?></p>
                                 </label>
 
                                 <br />
